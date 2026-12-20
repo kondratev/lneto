@@ -23,7 +23,8 @@ type Server struct {
 	connID       atomic.Uint32
 	nextAddr     [4]byte
 	subnet       ipv4.Prefix
-	hosts        map[[36]byte]serverEntry
+	hosts        []serverEntry
+	maxClients   int
 	vld          lneto.Validator
 	pending      int
 	leaseSeconds uint32
@@ -47,16 +48,17 @@ type ServerConfig struct {
 	LeaseSeconds uint32
 	// Port is the server listening port. Zero defaults to DefaultServerPort.
 	Port uint16
+	// MaxClients limits simultaneous tracked clients. Zero allows unlimited
+	// clients with a dynamically growing host table. Positive values preallocate
+	// fixed capacity and reject new clients once full.
+	MaxClients int
 }
 
 type serverEntry struct {
-	hostname    string
-	xid         uint32
-	port        uint16
-	addr        [4]byte
-	requestlist [10]byte
-	hwaddr      [6]byte
-	clientIdlen uint8
+	clientID [36]byte
+	xid      uint32
+	addr     [4]byte
+	hwaddr   [6]byte
 	// Possible states:
 	//  - 0: No entry/uninitialized
 	//  - Init: Server received discover, pending Offer sent out.
@@ -66,14 +68,26 @@ type serverEntry struct {
 	state ClientState
 }
 
+type serverRequestOptions struct {
+	msgType     MessageType
+	clientID    [36]byte
+	clientIDLen uint8
+	reqAddr     []byte
+}
+
 // Configure resets and configures the server with the given configuration.
 // The connection ID is incremented on each call to invalidate existing connections.
-// The hosts map is reused across calls to avoid reallocation.
 func (sv *Server) Configure(cfg ServerConfig) error {
 	if !cfg.Subnet.IsValid() {
 		return errors.New("dhcpv4 server: invalid subnet")
 	} else if !cfg.Subnet.Contains(cfg.ServerAddr) {
 		return errors.New("dhcpv4 server: server address outside subnet")
+	} else if cfg.MaxClients < 0 {
+		return errors.New("dhcpv4 server: invalid MaxClients")
+	}
+	hosts := sv.hosts[:0]
+	if cfg.MaxClients > cap(hosts) {
+		hosts = make([]serverEntry, 0, cfg.MaxClients)
 	}
 	port := cfg.Port
 	if port == 0 {
@@ -82,14 +96,6 @@ func (sv *Server) Configure(cfg ServerConfig) error {
 	lease := cfg.LeaseSeconds
 	if lease == 0 {
 		lease = 3600
-	}
-	hosts := sv.hosts
-	if hosts == nil {
-		hosts = make(map[[36]byte]serverEntry)
-	} else {
-		for k := range hosts {
-			delete(hosts, k)
-		}
 	}
 	connID := sv.connID.Load()
 	*sv = Server{
@@ -101,6 +107,7 @@ func (sv *Server) Configure(cfg ServerConfig) error {
 		leaseSeconds: lease,
 		nextAddr:     cfg.Subnet.Next(cfg.ServerAddr),
 		hosts:        hosts,
+		maxClients:   cfg.MaxClients,
 	}
 	sv.connID.Store(connID + 1)
 	return nil
@@ -110,10 +117,48 @@ func (sv *Server) ConnectionID() *atomic.Uint32 { return &sv.connID }
 func (sv *Server) Protocol() uint64             { return uint64(lneto.IPProtoUDP) }
 func (sv *Server) LocalPort() uint16            { return sv.port }
 
+//go:noinline
+func parseServerOptions(dfrm Frame, out *serverRequestOptions) error {
+	opts := dfrm.RawData()[OptionsOffset:]
+	for ptr := 0; ptr+1 < len(opts); {
+		optnum := OptNum(opts[ptr])
+		if optnum == OptEnd {
+			break
+		} else if optnum == OptWordAligned {
+			ptr++
+			continue
+		}
+		optlen := int(opts[ptr+1])
+		if ptr+2+optlen > len(opts) {
+			return lneto.ErrInvalidLengthField
+		}
+		data := opts[ptr+2 : ptr+2+optlen]
+		switch optnum {
+		case OptMessageType:
+			if len(data) == 1 {
+				out.msgType = MessageType(data[0])
+			}
+		case OptClientIdentifier:
+			if len(data) <= len(out.clientID) {
+				copy(out.clientID[:], data)
+				out.clientIDLen = uint8(len(data))
+			}
+		case OptRequestedIPaddress:
+			if len(data) == 4 {
+				out.reqAddr = data
+			}
+		case OptParameterRequestList:
+			if len(data) > 36 {
+				return errors.New("too many request options")
+			}
+		}
+		ptr += optlen + 2
+	}
+	return nil
+}
+
 func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
-	isIPLayer := frameOffset >= 28
-	dhcpData := carrierData[frameOffset:]
-	dfrm, err := NewFrame(dhcpData)
+	dfrm, err := NewFrame(carrierData[frameOffset:])
 	if err != nil {
 		return err
 	}
@@ -121,118 +166,86 @@ func (sv *Server) Demux(carrierData []byte, frameOffset int) error {
 	if sv.vld.HasError() {
 		return sv.vld.ErrPop()
 	}
-
-	var msgType MessageType
-	var clientID []byte
-	var reqlist []byte
-	var reqAddr []byte
-	var hostname []byte
-	err = dfrm.ForEachOption(func(off int, op OptNum, data []byte) error {
-		switch op {
-		case OptMessageType:
-			if len(data) == 1 {
-				msgType = MessageType(data[0])
-			}
-		case OptHostName:
-			if len(data) <= 36 {
-				hostname = data
-			}
-		case OptClientIdentifier:
-			if len(data) <= 36 {
-				clientID = data
-			}
-		case OptParameterRequestList:
-			if len(data) > 36 {
-				return errors.New("too many request options")
-			}
-			reqlist = data
-		case OptRequestedIPaddress:
-			if len(data) == 4 {
-				reqAddr = data
-			}
-		}
-		return nil
-	})
-	if err != nil {
+	var parsed serverRequestOptions
+	if err := parseServerOptions(dfrm, &parsed); err != nil {
 		return err
 	}
-	var clientIDRaw [36]byte
-	var client serverEntry
-	var clientExists bool
-	if len(clientID) == 0 {
-		// No explicit client identifier: use chaddr as the stable lookup key.
-		// This lets the server correlate Discover→Offer→Request even when
-		// ciaddr=0.0.0.0 (client has no IP yet), which is the normal case
-		// for first-time lease acquisition (RFC 2131 §4.3.1).
-		chaddr := *dfrm.CHAddrAs6()
-		copy(clientIDRaw[:], chaddr[:])
-		client, clientExists = sv.getClient(clientIDRaw)
-		if !clientExists {
-			// Fallback: look up by ciaddr for clients that did send ciaddr.
-			ciaddr := *dfrm.CIAddr()
-			if ciaddr != ([4]byte{}) {
-				client, clientIDRaw, clientExists = sv.getClientByIP(ciaddr)
-			}
-		}
-	} else {
-		copy(clientIDRaw[:], clientID)
-		client, clientExists = sv.getClient(clientIDRaw)
+	var clientID [36]byte
+	if !sv.resolveRequestClient(dfrm, &parsed, &clientID) {
+		return errUnknownClient
 	}
+	return sv.handleRequest(dfrm, parsed.msgType, &clientID, parsed.reqAddr)
+}
 
+//go:noinline
+func (sv *Server) resolveRequestClient(dfrm Frame, parsed *serverRequestOptions, key *[36]byte) bool {
+	if parsed.clientIDLen != 0 {
+		copy(key[:], parsed.clientID[:parsed.clientIDLen])
+		if sv.getClient(key) != nil {
+			return true
+		}
+		return parsed.msgType == MsgDiscover
+	}
+	copy(key[:], dfrm.CHAddrAs6()[:])
+	if sv.getClient(key) != nil {
+		return true
+	}
+	ciaddr := *dfrm.CIAddr()
+	if ciaddr != ([4]byte{}) && sv.getClientByIP(&ciaddr, key) != nil {
+		return true
+	}
+	return parsed.msgType == MsgDiscover
+}
+
+//go:noinline
+func (sv *Server) handleRequest(dfrm Frame, msgType MessageType, key *[36]byte, reqAddr []byte) error {
+	entry := sv.getClient(key)
 	switch msgType {
 	case MsgDiscover:
-		if clientExists && (client.state == StateInit || client.state == StateRequesting) {
-			sv.pending-- // Cancel unfulfilled pending response.
+		if entry != nil && (entry.state == StateInit || entry.state == StateRequesting) {
+			sv.pending--
 		}
-		if !clientExists {
+		if entry == nil {
+			entry = sv.addHost(key)
+			if entry == nil {
+				return errPoolExhausted
+			}
 			addr, ok := sv.allocAddr(reqAddr)
 			if !ok {
 				return errPoolExhausted
 			}
-			client.addr = addr
+			entry.addr = addr
 		}
-		copy(client.requestlist[:], reqlist)
-		client.state = StateInit
-		client.hostname = string(hostname)
-		client.xid = dfrm.XID()
-		client.hwaddr = *dfrm.CHAddrAs6()
-		if isIPLayer {
-			_, client.port, _ = getSrcIPPort(carrierData)
-		}
-		client.clientIdlen = uint8(len(clientID))
+		entry.state = StateInit
+		entry.xid = dfrm.XID()
+		entry.hwaddr = *dfrm.CHAddrAs6()
 		sv.pending++
-
 	case MsgRequest:
-		if !clientExists {
+		if entry == nil {
 			return errUnknownClient
-		} else if dfrm.XID() != client.xid {
+		} else if dfrm.XID() != entry.xid {
 			return errUnexpectedXID
-		} else if client.state != StateSelecting && client.state != StateRequesting {
+		} else if entry.state != StateSelecting && entry.state != StateRequesting {
 			return errUnexpectedState
 		}
-		if client.state == StateSelecting {
-			client.state = StateRequesting
+		if entry.state == StateSelecting {
+			entry.state = StateRequesting
 			sv.pending++
 		}
-
 	case MsgRelease:
-		if clientExists {
-			if client.state == StateInit || client.state == StateRequesting {
+		if entry != nil {
+			if entry.state == StateInit || entry.state == StateRequesting {
 				sv.pending--
 			}
-			delete(sv.hosts, clientIDRaw)
-			return nil
+			sv.deleteHost(key)
 		}
-
 	default:
 		return errUnhandledMsg
 	}
-	sv.hosts[clientIDRaw] = client
 	return nil
 }
 
 func (sv *Server) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (int, error) {
-	carrierIsIP := offsetToIP >= 0
 	dfrm, err := NewFrame(carrierData[offsetToFrame:])
 	if err != nil {
 		return 0, err
@@ -242,97 +255,145 @@ func (sv *Server) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int)
 		return 0, errOptionNotFit
 	}
 	if sv.pending == 0 {
-		return 0, nil // No pending outgoing frames.
+		return 0, nil
 	}
-
-	var client serverEntry
-	var clientID [36]byte
-	for k, v := range sv.hosts {
-		pending := v.state == StateInit || v.state == StateRequesting
-		if pending {
-			client = v
-			clientID = k
-			break
-		}
+	entry := sv.selectPendingHost()
+	if entry == nil {
+		return 0, nil
 	}
-	if client.state == 0 {
-		return 0, nil // Nothing to do.
-	}
-	futureState := ClientState(0)
-	var nopt int
-	switch client.state {
-	case StateInit:
-		futureState = StateSelecting
-		nopt, err = EncodeOption(optBuf[nopt:], OptMessageType, byte(MsgOffer))
-	case StateRequesting:
-		futureState = StateBound
-		nopt, err = EncodeOption(optBuf[nopt:], OptMessageType, byte(MsgAck))
-		*dfrm.CIAddr() = client.addr
-	}
-	if err != nil {
+	nopt := encodeReplyOptions(sv, entry, optBuf)
+	if err := sv.fillReplyHeader(entry, dfrm, carrierData, offsetToIP); err != nil {
 		return 0, err
 	}
-	n, _ := EncodeOption(optBuf[nopt:], OptServerIdentification, sv.siaddr[:]...)
-	nopt += n
+	if entry.state == StateInit {
+		entry.state = StateSelecting
+	} else {
+		entry.state = StateBound
+	}
+	sv.pending--
+	return OptionsOffset + nopt, nil
+}
+
+//go:noinline
+func (sv *Server) selectPendingHost() *serverEntry {
+	for i := range len(sv.hosts) {
+		entry := &sv.hosts[i]
+		if entry.state == StateInit || entry.state == StateRequesting {
+			return entry
+		}
+	}
+	return nil
+}
+
+func writeReplyOption(dst []byte, opt OptNum, data []byte) int {
+	dst[0] = byte(opt)
+	dst[1] = byte(len(data))
+	copy(dst[2:], data)
+	return 2 + len(data)
+}
+
+//go:noinline
+func encodeReplyOptions(sv *Server, entry *serverEntry, optBuf []byte) int {
+	nopt := 0
+	var msg byte
+	if entry.state == StateInit {
+		msg = byte(MsgOffer)
+	} else {
+		msg = byte(MsgAck)
+	}
+	nopt += writeReplyOption(optBuf[nopt:], OptMessageType, []byte{msg})
+	nopt += writeReplyOption(optBuf[nopt:], OptServerIdentification, sv.siaddr[:])
 	if sv.gwaddr != [4]byte{} {
-		n, _ = EncodeOption(optBuf[nopt:], OptRouter, sv.gwaddr[:]...)
-		nopt += n
+		nopt += writeReplyOption(optBuf[nopt:], OptRouter, sv.gwaddr[:])
 	}
 	if sv.subnet.IsValid() {
-		bits := uint(sv.subnet.Bits())
-		mask := ^uint32(0) << (32 - bits)
 		var maskBuf [4]byte
+		mask := ^uint32(0) << (32 - uint(sv.subnet.Bits()))
 		binary.BigEndian.PutUint32(maskBuf[:], mask)
-		n, _ = EncodeOption(optBuf[nopt:], OptSubnetMask, maskBuf[:]...)
-		nopt += n
+		nopt += writeReplyOption(optBuf[nopt:], OptSubnetMask, maskBuf[:])
 	}
 	if sv.dns != [4]byte{} {
-		n, _ = EncodeOption(optBuf[nopt:], OptDNSServers, sv.dns[:]...)
-		nopt += n
+		nopt += writeReplyOption(optBuf[nopt:], OptDNSServers, sv.dns[:])
 	}
 	if sv.leaseSeconds > 0 {
-		n, _ = EncodeOption32(optBuf[nopt:], OptIPAddressLeaseTime, sv.leaseSeconds)
-		nopt += n
-		n, _ = EncodeOption32(optBuf[nopt:], OptRenewTimeValue, sv.leaseSeconds/2)
-		nopt += n
-		n, _ = EncodeOption32(optBuf[nopt:], OptRebindingTimeValue, sv.leaseSeconds*7/8)
-		nopt += n
+		var tmp [4]byte
+		binary.BigEndian.PutUint32(tmp[:], sv.leaseSeconds)
+		nopt += writeReplyOption(optBuf[nopt:], OptIPAddressLeaseTime, tmp[:])
+		binary.BigEndian.PutUint32(tmp[:], sv.leaseSeconds/2)
+		nopt += writeReplyOption(optBuf[nopt:], OptRenewTimeValue, tmp[:])
+		binary.BigEndian.PutUint32(tmp[:], sv.leaseSeconds*7/8)
+		nopt += writeReplyOption(optBuf[nopt:], OptRebindingTimeValue, tmp[:])
 	}
 	optBuf[nopt] = byte(OptEnd)
-	nopt++
+	return nopt + 1
+}
 
+//go:noinline
+func (sv *Server) fillReplyHeader(client *serverEntry, dfrm Frame, carrierData []byte, offsetToIP int) error {
 	dfrm.ClearHeader()
 	dfrm.SetOp(OpReply)
 	dfrm.SetHardware(1, 6, 0)
 	dfrm.SetXID(client.xid)
 	dfrm.SetSecs(0)
 	dfrm.SetFlags(0)
-	*dfrm.YIAddr() = client.addr // Offer here.
+	*dfrm.YIAddr() = client.addr
 	*dfrm.SIAddr() = sv.siaddr
 	*dfrm.GIAddr() = sv.gwaddr
 	copy(dfrm.CHAddrAs6()[:], client.hwaddr[:])
 	dfrm.SetMagicCookie(MagicCookie)
-	if carrierIsIP {
-		err = internal.SetIPAddrs(carrierData[offsetToIP:], 0, sv.siaddr[:], client.addr[:])
-		if err != nil {
-			return 0, err
+	if offsetToIP >= 0 {
+		if err := internal.SetIPAddrs(carrierData[offsetToIP:], 0, sv.siaddr[:], client.addr[:]); err != nil {
+			return err
 		}
 		// Per RFC 2131 §4.1: unicast Offer/Ack to chaddr because the client
 		// does not yet have the offered IP, so no ARP entry exists.
-		// The Ethernet layer sets dst=gwmac before calling us; overwrite it
-		// here so the frame reaches the client via its hardware address.
-		// offsetToIP==14 means the Ethernet header is at carrierData[0:14].
 		if offsetToIP >= 14 {
 			copy(carrierData[offsetToIP-14:offsetToIP-8], client.hwaddr[:])
 		}
 	}
+	return nil
+}
 
-	client.state = futureState
+func (sv *Server) addHost(key *[36]byte) *serverEntry {
+	if sv.maxClients > 0 && len(sv.hosts) >= sv.maxClients {
+		return nil
+	}
+	sv.hosts = append(sv.hosts, serverEntry{clientID: *key})
+	return &sv.hosts[len(sv.hosts)-1]
+}
 
-	// Set server state.
-	sv.hosts[clientID] = client
-	sv.pending--
-	return OptionsOffset + nopt, nil
+func (sv *Server) deleteHost(key *[36]byte) {
+	for i := range sv.hosts {
+		if sv.hosts[i].clientID != *key {
+			continue
+		}
+		last := len(sv.hosts) - 1
+		sv.hosts[i] = sv.hosts[last]
+		sv.hosts[last] = serverEntry{}
+		sv.hosts = sv.hosts[:last]
+		return
+	}
+}
+
+func (sv *Server) getClient(key *[36]byte) *serverEntry {
+	for i := range len(sv.hosts) {
+		if sv.hosts[i].clientID == *key {
+			return &sv.hosts[i]
+		}
+	}
+	return nil
+}
+
+//go:noinline
+func (sv *Server) getClientByIP(ip *[4]byte, key *[36]byte) *serverEntry {
+	for i := range len(sv.hosts) {
+		entry := &sv.hosts[i]
+		if entry.addr == *ip {
+			*key = entry.clientID
+			return entry
+		}
+	}
+	return nil
 }
 
 // allocAddr allocates the next available address from the pool.
@@ -341,9 +402,6 @@ func (sv *Server) allocAddr(reqAddr []byte) ([4]byte, bool) {
 	if len(reqAddr) == 4 && sv.isAddrUsable([4]byte(reqAddr)) {
 		return [4]byte(reqAddr), true
 	}
-	// At most len(hosts)+5 addresses are unusable (leases, network, broadcast,
-	// server, gateway, DNS), so if any address is free the cursor reaches it
-	// within that many steps. Wrapping past the subnet end is harmless.
 	for range len(sv.hosts) + 6 {
 		a := sv.nextAddr
 		sv.nextAddr = sv.subnet.Next(a)
@@ -362,39 +420,14 @@ func (sv *Server) isAddrUsable(addr [4]byte) bool {
 	}
 	hostMask := ^uint32(0) >> sv.subnet.Bits()
 	host := binary.BigEndian.Uint32(addr[:]) & hostMask
-	return host != 0 && host != hostMask && !sv.isAddrAssigned(addr)
+	return host != 0 && host != hostMask && !sv.isAddrAssigned(&addr)
 }
 
-func (sv *Server) isAddrAssigned(addr [4]byte) bool {
-	for _, v := range sv.hosts {
-		if v.addr == addr {
+func (sv *Server) isAddrAssigned(addr *[4]byte) bool {
+	for i := range len(sv.hosts) {
+		if sv.hosts[i].addr == *addr {
 			return true
 		}
 	}
 	return false
-}
-
-func (sv *Server) getClient(clientID [36]byte) (serverEntry, bool) {
-	entry, ok := sv.hosts[clientID]
-	return entry, ok
-}
-
-func (sv *Server) getClientByIP(ip [4]byte) (serverEntry, [36]byte, bool) {
-	for k, v := range sv.hosts {
-		if v.addr == ip {
-			return v, k, true
-		}
-	}
-	return serverEntry{}, [36]byte{}, false
-}
-
-func getSrcIPPort(ipCarrier []byte) (srcaddr []byte, port uint16, err error) {
-	srcaddr, _, _, off, err := internal.GetIPAddr(ipCarrier)
-	if err != nil {
-		return srcaddr, port, err
-	} else if len(ipCarrier[off:]) < 2 {
-		return srcaddr, port, errors.New("getSrcIPPort got only IP layer")
-	}
-	port = binary.BigEndian.Uint16(ipCarrier[off:]) // TCP and UDP share same port offsets.
-	return srcaddr, port, nil
 }

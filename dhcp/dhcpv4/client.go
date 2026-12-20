@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sync/atomic"
+	"time"
 
 	"github.com/soypat/lneto"
 	"github.com/soypat/lneto/internal"
@@ -23,20 +24,22 @@ type Client struct {
 	dns         []netip.Addr
 	ntps        []netip.Addr
 
-	svIPtos    ipv4.ToS
-	tRenew     uint32
-	tRebind    uint32
-	tIPLease   uint32
-	currentXID uint32
-	state      ClientState
-	clientMAC  [6]byte
-	offer      addr4
-	svip       addr4 // OptServerIdentification.
-	reqIP      addr4
-	router     addr4
-	subnet     addr4
-	broadcast  addr4
-	gateway    addr4
+	svIPtos         ipv4.ToS
+	tRenew          uint32
+	tRebind         uint32
+	tIPLease        uint32
+	currentXID      uint32
+	state           ClientState
+	retransmitAt    time.Time
+	retransmitDelay time.Duration
+	clientMAC       [6]byte
+	offer           addr4
+	svip            addr4 // OptServerIdentification.
+	reqIP           addr4
+	router          addr4
+	subnet          addr4
+	broadcast       addr4
+	gateway         addr4
 
 	auxbuf [64]byte
 }
@@ -127,12 +130,20 @@ func (c *Client) setIP(carrierFrame []byte, offsetToIP int) {
 func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) (int, error) {
 	if c.isClosed() {
 		return 0, net.ErrClosed
-	} else if c.state == StateSelecting && !c.offer.valid {
-		return 0, nil // No offer received yet.
 	} else if c.state == StateBound {
 		return 0, nil // Done!
+	}
+	now := time.Now()
+	if c.state == StateSelecting && !c.offer.valid {
+		if now.Before(c.retransmitAt) {
+			return 0, nil // No offer received yet.
+		}
+		c.state = StateInit
 	} else if c.state == StateRequesting {
-		return 0, nil // Currently awaiting ACK.
+		if now.Before(c.retransmitAt) {
+			return 0, nil // Currently awaiting ACK.
+		}
+		c.state = StateSelecting
 	}
 	dst := carrierData[offsetToFrame:]
 	frm, err := NewFrame(dst)
@@ -194,6 +205,15 @@ func (c *Client) Encapsulate(carrierData []byte, offsetToIP, offsetToFrame int) 
 	c.setHeader(frm)
 	c.setIP(carrierData, offsetToIP)
 	c.state = nextState
+	if c.retransmitDelay == 0 {
+		c.retransmitDelay = 500 * time.Millisecond
+	} else if c.retransmitDelay < 4*time.Second {
+		c.retransmitDelay *= 2
+		if c.retransmitDelay > 4*time.Second {
+			c.retransmitDelay = 4 * time.Second
+		}
+	}
+	c.retransmitAt = now.Add(c.retransmitDelay)
 	return OptionsOffset + numOpts, nil
 }
 

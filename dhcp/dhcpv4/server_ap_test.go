@@ -142,6 +142,9 @@ func TestServerCiaddrFallback(t *testing.T) {
 		t.Fatalf("BeginRequest: %v", err)
 	}
 	assignedIP := doraWithClient(t, &sv, &cl)
+	if len(sv.hosts) != 1 || string(sv.hosts[0].clientID[:len("device-id")]) != "device-id" {
+		t.Fatalf("server did not key client by explicit ClientID: %q", sv.hosts[0].clientID[:len("device-id")])
+	}
 
 	// RELEASE: no ClientID, ciaddr = assignedIP.
 	// chaddr lookup fails (entry is keyed by "device-id"), so server must
@@ -249,4 +252,56 @@ func doraWithClient(t *testing.T, sv *Server, cl *Client) (assignedIP [4]byte) {
 		t.Errorf("want StateBound, got %s", cl.State())
 	}
 	return assignedIP
+}
+
+// TestServerDefaultUnlimitedClients verifies zero MaxClients keeps a growing
+// host table, so more clients than a small fixed capacity can obtain leases.
+func TestServerDefaultUnlimitedClients(t *testing.T) {
+	svAddr := [4]byte{192, 168, 4, 1}
+	var sv Server
+	if err := sv.Configure(ServerConfig{
+		ServerAddr: svAddr,
+		Gateway:    svAddr,
+		Subnet:     ipv4.PrefixFrom(svAddr, 24),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const clients = 16
+	for i := range clients {
+		chaddr := [6]byte{0x02, 0, 0, 0, byte(i >> 8), byte(i)}
+		doraNoClientID(t, &sv, chaddr, uint32(i+1))
+	}
+	if len(sv.hosts) != clients {
+		t.Fatalf("host table has %d entries, want %d", len(sv.hosts), clients)
+	}
+}
+
+// TestServerMaxClientsLimit verifies MaxClients caps the preallocated table.
+func TestServerMaxClientsLimit(t *testing.T) {
+	svAddr := [4]byte{192, 168, 4, 1}
+	var sv Server
+	if err := sv.Configure(ServerConfig{
+		ServerAddr: svAddr,
+		Gateway:    svAddr,
+		Subnet:     ipv4.PrefixFrom(svAddr, 24),
+		MaxClients: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if cap(sv.hosts) != 1 {
+		t.Fatalf("preallocated capacity %d, want 1", cap(sv.hosts))
+	}
+	doraNoClientID(t, &sv, [6]byte{0x02, 0, 0, 0, 0, 1}, 1)
+	var cl Client
+	if err := cl.BeginRequest(2, RequestConfig{ClientHardwareAddr: [6]byte{0x02, 0, 0, 0, 0, 2}}); err != nil {
+		t.Fatal(err)
+	}
+	var buf [512]byte
+	n, err := cl.Encapsulate(buf[:], -1, 0)
+	if err != nil || n == 0 {
+		t.Fatalf("discover encapsulate: n=%d err=%v", n, err)
+	}
+	if err := sv.Demux(buf[:n], 0); err != errPoolExhausted {
+		t.Fatalf("second client error %v, want %v", err, errPoolExhausted)
+	}
 }

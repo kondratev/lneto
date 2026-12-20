@@ -178,3 +178,79 @@ func TestSubnetTable_MulticastMAC(t *testing.T) {
 		}
 	}
 }
+
+// TestStackAsync_PassiveLearnOnDroppedTCP verifies a unicast TCP SYN dropped by
+// the stack because no listener exists still teaches the peer MAC. Without this
+// a server's RST or later SYN-ACK falls back to gateway/broadcast addressing.
+func TestStackAsync_PassiveLearnOnDroppedTCP(t *testing.T) {
+	const mtu = ethernet.MaxMTU
+	const port = 80
+	clientMAC := [6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x01}
+	serverMAC := [6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0x02}
+	routerMAC := [6]byte{0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF}
+
+	var sv StackAsync
+	err := sv.Reset(StackConfig{
+		Hostname:          "Server1",
+		RandSeed:          1234,
+		StaticAddress4:    [4]byte{10, 0, 0, 2},
+		MaxActiveTCPPorts: 1,
+		HardwareAddress:   serverMAC,
+		MTU:               mtu,
+		PassivePeers:      2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sv.SetGatewayHardwareAddr(routerMAC)
+	sv.SetSubnet4(sv.Addr4(), 24)
+
+	var client StackAsync
+	err = client.Reset(StackConfig{
+		Hostname:          "Client1",
+		RandSeed:          5678,
+		StaticAddress4:    [4]byte{10, 0, 0, 1},
+		HardwareAddress:   clientMAC,
+		MaxActiveTCPPorts: 1,
+		MTU:               mtu,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.SetGatewayHardwareAddr(serverMAC)
+
+	var conn tcp.Conn
+	err = conn.Configure(tcp.ConnConfig{
+		RxBuf: make([]byte, mtu), TxBuf: make([]byte, mtu),
+		TxPacketQueueSize: 4,
+		RWBackoff:         backoffYield,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.DialTCP(&conn, 54321, netip.AddrPortFrom(netip.AddrFrom4(sv.Addr4()), port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, mtu+ethernet.MaxOverheadSize)
+	n, err := client.EgressEthernet(buf)
+	if err != nil || n == 0 {
+		t.Fatalf("client egress SYN: n=%d err=%v", n, err)
+	}
+	err = sv.IngressEthernet(buf[:n])
+	if err != lneto.ErrPacketDrop {
+		t.Fatalf("ingress SYN without listener: got %v, want ErrPacketDrop", err)
+	}
+	var learned bool
+	for _, v := range sv.arpt.resolves4[:sv.arpt.passivePeers] {
+		if v.ip == [4]byte{10, 0, 0, 1} {
+			if [6]byte(v.mac) != clientMAC {
+				t.Fatalf("learned MAC %x, want %x", v.mac, clientMAC)
+			}
+			learned = true
+		}
+	}
+	if !learned {
+		t.Fatal("dropped unicast SYN did not populate passive peer table")
+	}
+}

@@ -145,10 +145,18 @@ func (s *StackAsync) IngressEthernet(ethernetFrame []byte) error {
 	s.stats.TotalReceived += uint64(len(ethernetFrame))
 	debugPacket("IN ", ethernetFrame)
 	err := s.link.Demux(ethernetFrame, 0)
-	if err == nil {
+	if err == nil || err == lneto.ErrPacketDrop && s.isUnicastToUs(ethernetFrame) {
 		s.arpt.learnFromIngressEthernet(ethernetFrame)
 	}
 	return err
+}
+
+func (s *StackAsync) isUnicastToUs(frame []byte) bool {
+	if len(frame) < 14 {
+		return false
+	}
+	mac := s.link.HardwareAddr6()
+	return internal.BytesEqual(frame[:6], mac[:])
 }
 
 // EgressEthernet writes the next ethernet frame to send into dstEthernetFrame from the stack.

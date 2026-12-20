@@ -56,11 +56,15 @@ func (a *subnetTable) hwDynamicResolve(addr [4]byte, arph *arp.Handler) (mac []b
 }
 
 func (a *subnetTable) learnFromIngressEthernet(ethernetFrame []byte) {
-	if len(ethernetFrame) > 14+20 &&
-		binary.BigEndian.Uint16(ethernetFrame[12:14]) == uint16(ethernet.TypeIPv4) {
-		src, _, _, _, _ := internal.GetIPAddr(ethernetFrame[14:])
-		a.learnPassive(src, ethernetFrame[6:12])
+	if len(ethernetFrame) <= 14+20 ||
+		binary.BigEndian.Uint16(ethernetFrame[12:14]) != uint16(ethernet.TypeIPv4) {
+		return
 	}
+	src, _, _, _, err := internal.GetIPAddr(ethernetFrame[14:])
+	if err != nil {
+		return
+	}
+	a.learnPassive(src, ethernetFrame[6:12])
 }
 
 // learnPassive stores or updates a passively observed MAC/IP tuple in the reserved slots.
